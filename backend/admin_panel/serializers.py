@@ -3,6 +3,7 @@ from rest_framework import serializers
 from users.models import User
 from addresses.models import Address
 from catalog.models import Item
+from bookings.models import Booking
 from bookings.services import get_item_availability
 
 
@@ -142,4 +143,126 @@ class AdminInventoryItemSerializer(serializers.ModelSerializer):
 
     def get_active_bookings_count(self, obj):
         return obj.bookings.filter(status__in=['waiting_for_pickup', 'rental_in_progress']).count()
+
+
+class AdminPaymentTransactionSerializer(serializers.ModelSerializer):
+    payment_id = serializers.SerializerMethodField()
+    refund_id = serializers.SerializerMethodField()
+    booking_id = serializers.IntegerField(source='id', read_only=True)
+    booking_status = serializers.CharField(source='status', read_only=True)
+    booking_status_display = serializers.CharField(source='get_status_display', read_only=True)
+    user_id = serializers.IntegerField(source='renter_id', read_only=True)
+    user_name = serializers.SerializerMethodField()
+    user_email = serializers.EmailField(source='renter.email', read_only=True)
+    user_phone = serializers.CharField(source='renter.phone_number', read_only=True)
+    owner_name = serializers.SerializerMethodField()
+    owner_email = serializers.EmailField(source='owner.email', read_only=True)
+    item_id = serializers.IntegerField(read_only=True)
+    item_name = serializers.CharField(source='item.name', read_only=True)
+    item_category = serializers.SerializerMethodField()
+    payment_amount = serializers.DecimalField(source='total_amount', max_digits=10, decimal_places=2, read_only=True)
+    payment_method_display = serializers.CharField(source='get_payment_method_display', read_only=True)
+    payment_status_display = serializers.CharField(source='get_payment_status_display', read_only=True)
+    payment_date = serializers.SerializerMethodField()
+    razorpay_transaction_id = serializers.SerializerMethodField()
+    razorpay_order_id = serializers.SerializerMethodField()
+    refund_status = serializers.SerializerMethodField()
+    refund_status_display = serializers.SerializerMethodField()
+    refund_reference_id = serializers.SerializerMethodField()
+    refund_date = serializers.SerializerMethodField()
+
+    class Meta:
+        model = Booking
+        fields = [
+            'id',
+            'payment_id',
+            'refund_id',
+            'booking_id',
+            'booking_reference',
+            'booking_status',
+            'booking_status_display',
+            'user_id',
+            'user_name',
+            'user_email',
+            'user_phone',
+            'owner_name',
+            'owner_email',
+            'item_id',
+            'item_name',
+            'item_category',
+            'payment_amount',
+            'rental_amount',
+            'deposit_amount',
+            'discount_amount',
+            'payment_method',
+            'payment_method_display',
+            'payment_status',
+            'payment_status_display',
+            'payment_verified_at',
+            'payment_date',
+            'razorpay_transaction_id',
+            'razorpay_order_id',
+            'refund_amount',
+            'refund_status',
+            'refund_status_display',
+            'refund_reference_id',
+            'refund_initiated_at',
+            'refunded_at',
+            'cash_returned_at',
+            'refund_date',
+            'refund_error',
+            'created_at',
+        ]
+
+    def get_payment_id(self, obj):
+        return f"PAY-{obj.id}"
+
+    def get_refund_id(self, obj):
+        return f"RF-{obj.id}"
+
+    def get_user_name(self, obj):
+        if not obj.renter:
+            return 'Customer'
+        return obj.renter.full_name or obj.renter.email
+
+    def get_owner_name(self, obj):
+        if not obj.owner:
+            return 'Host'
+        return obj.owner.full_name or obj.owner.email
+
+    def get_item_category(self, obj):
+        if obj.item and obj.item.category:
+            return obj.item.category.name
+        return ''
+
+    def get_payment_date(self, obj):
+        if obj.payment_status in ('paid', 'refunded'):
+            return obj.payment_verified_at or obj.created_at
+        return obj.created_at
+
+    def get_razorpay_transaction_id(self, obj):
+        return obj.payment_transaction_id or None
+
+    def get_razorpay_order_id(self, obj):
+        return obj.razorpay_order_id or None
+
+    def get_refund_status(self, obj):
+        if obj.refund_status:
+            return obj.refund_status
+        if obj.payment_status == 'refunded' or obj.cash_returned_at:
+            return 'processed'
+        return ''
+
+    def get_refund_status_display(self, obj):
+        if obj.refund_status:
+            return obj.get_refund_status_display()
+        if obj.payment_status == 'refunded' or obj.cash_returned_at:
+            return 'Refund Completed'
+        return ''
+
+    def get_refund_reference_id(self, obj):
+        return obj.refund_transaction_id or None
+
+    def get_refund_date(self, obj):
+        return obj.refunded_at or obj.cash_returned_at or obj.refund_initiated_at
 

@@ -180,6 +180,18 @@ export function updateAdminStock(id, stock) {
   })
 }
 
+// PAYMENT & REFUND MANAGEMENT API (Admin)
+export function getAdminPaymentSummary() {
+  return apiRequest('/admin/payments/summary/')
+}
+
+export function getAdminPayments(params = {}) {
+  const q = new URLSearchParams(
+    Object.entries(params).filter(([, v]) => v !== undefined && v !== null && v !== '')
+  ).toString()
+  return apiRequest(`/admin/payments/${q ? `?${q}` : ''}`)
+}
+
 
 // PUBLIC ITEMS & CATEGORIES API (Customer Frontend)
 export function getPublicCategories() {

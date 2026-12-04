@@ -36,6 +36,7 @@ from .services import (
     expire_stale_pending_bookings,
     get_item_availability,
     locked_booking_transition,
+    notify_admins,
     notify_booking_event,
     process_availability_notifications_for_item,
     get_or_create_razorpay_order_for_booking,
@@ -238,6 +239,20 @@ class CancelBookingView(APIView):
             update_fields.extend(['refund_amount', 'refund_status'])
 
         booking.save(update_fields=update_fields)
+
+        if is_online_paid or is_offline_paid:
+            transaction.on_commit(
+                lambda b=booking: notify_admins(
+                    title="Refund Initiated",
+                    message=(
+                        f"Paid booking #{b.booking_reference} ({b.item.name}) was cancelled. "
+                        f"Refund of ₹{b.refund_amount or b.total_amount} is pending."
+                    ),
+                    booking=b,
+                    item=b.item,
+                    event='admin_refund_initiated',
+                )
+            )
 
         # Notify users who requested availability notifications for this item
         transaction.on_commit(
@@ -969,6 +984,17 @@ class ReportProblemView(APIView):
             owner=booking.owner,
             description=description,
             status='open'
+        )
+
+        notify_admins(
+            title="Issue Reported",
+            message=(
+                f"{request.user.full_name or request.user.email} reported an issue for "
+                f"booking #{booking.booking_reference} ({booking.item.name})."
+            ),
+            booking=booking,
+            item=booking.item,
+            event='admin_issue_reported',
         )
 
         serializer = IssueReportSerializer(report, context={'request': request})

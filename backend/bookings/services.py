@@ -6,6 +6,7 @@ import hashlib
 import uuid
 import razorpay
 from django.conf import settings
+from django.contrib.auth import get_user_model
 from django.db.models import Q
 from django.db import transaction
 from django.shortcuts import get_object_or_404
@@ -16,6 +17,36 @@ from django.utils import timezone
 from .models import Booking, AvailabilityNotificationRequest, InAppNotification, ProcessedWebhookEvent
 
 logger = logging.getLogger(__name__)
+
+
+def notify_admins(title, message, booking=None, item=None, event=''):
+    """
+    Creates real InAppNotification records for active staff/superuser admins.
+    Uses get_or_create when (booking, event) is supplied to avoid duplicates.
+    """
+    User = get_user_model()
+    admins = User.objects.filter(Q(is_staff=True) | Q(is_superuser=True), is_active=True)
+    for admin_user in admins:
+        if booking is not None and event:
+            InAppNotification.objects.get_or_create(
+                user=admin_user,
+                booking=booking,
+                event=event,
+                defaults={
+                    'item': item or getattr(booking, 'item', None),
+                    'title': title,
+                    'message': message,
+                }
+            )
+        else:
+            InAppNotification.objects.create(
+                user=admin_user,
+                booking=booking,
+                item=item or (getattr(booking, 'item', None) if booking else None),
+                event=event,
+                title=title,
+                message=message,
+            )
 
 
 def process_availability_notifications_for_item(item_id):
@@ -485,6 +516,13 @@ def process_razorpay_webhook_event(event_data):
                     'refund_transaction_id', 'refund_amount', 'refund_status',
                     'payment_status', 'updated_at'
                 ])
+                transaction.on_commit(lambda: notify_admins(
+                    title="Refund Failed",
+                    message=f"Razorpay refund failed for booking #{booking.booking_reference} ({booking.item.name}).",
+                    booking=booking,
+                    item=booking.item,
+                    event='admin_refund_failed',
+                ))
 
             elif event_type == 'refund.created':
                 if booking.refund_status != 'processed':
@@ -554,6 +592,18 @@ def notify_payment_verified(booking):
     except Exception as e:
         logger.warning(f"Web push dispatch to renter failed: {e}")
 
+
+    # 3. Notify active admins
+    notify_admins(
+        title="Payment Verified",
+        message=(
+            f"Payment of ₹{booking.total_amount} for booking #{booking.booking_reference} "
+            f"({booking.item.name}) was verified ({booking.get_payment_method_display()})."
+        ),
+        booking=booking,
+        item=booking.item,
+        event='admin_payment_verified',
+    )
 
 def confirm_offline_booking_payment(booking, user):
     """
@@ -708,6 +758,15 @@ def notify_booking_event(booking, event):
     if event != 'requested':
         InAppNotification.objects.filter(
             booking=booking, event='requested', user=booking.owner).update(is_read=True)
+    else:
+        renter_name = booking.renter.full_name or booking.renter.email
+        notify_admins(
+            title='New Booking Request',
+            message=f"{renter_name} requested {booking.requested_quantity} unit(s) of {booking.item.name} (#{booking.booking_reference}).",
+            booking=booking,
+            item=booking.item,
+            event='admin_booking_requested',
+        )
 
     # Web Push Notification (Informational only, graceful error handling)
     try:
@@ -856,6 +915,13 @@ def initiate_booking_refund(booking_or_id):
         booking.refund_status = 'failed'
         booking.refund_error = str(exc)
         booking.save(update_fields=['refund_status', 'refund_error', 'updated_at'])
+        notify_admins(
+            title="Refund Failed",
+            message=f"Refund initiation failed for booking #{booking.booking_reference} ({booking.item.name}).",
+            booking=booking,
+            item=booking.item,
+            event='admin_refund_failed',
+        )
         return {
             'status': 'failed',
             'error': str(exc),
@@ -879,6 +945,9 @@ def initiate_booking_refund(booking_or_id):
         'refund_transaction_id', 'refund_amount', 'refund_status',
         'refund_error', 'payment_status', 'refunded_at', 'updated_at'
     ])
+
+    if booking.refund_status == 'processed':
+        notify_refund_processed(booking)
 
     return {
         'status': booking.refund_status,
@@ -924,6 +993,16 @@ def confirm_offline_refund(booking, user):
             'cash_returned_at', 'cash_returned_by', 'payment_status',
             'refund_status', 'refunded_at', 'refund_amount', 'updated_at'
         ])
+        transaction.on_commit(lambda: notify_admins(
+            title="Offline Refund Completed",
+            message=(
+                f"Offline cash refund of ₹{locked_booking.refund_amount or locked_booking.total_amount} "
+                f"for booking #{locked_booking.booking_reference} ({locked_booking.item.name}) was confirmed."
+            ),
+            booking=locked_booking,
+            item=locked_booking.item,
+            event='admin_refund_processed',
+        ))
     return locked_booking
 
 
@@ -942,6 +1021,16 @@ def notify_refund_processed(booking):
         booking=booking,
         event='refund_processed_renter',
         defaults={'item': booking.item, 'title': title, 'message': message}
+    )
+    notify_admins(
+        title="Refund Completed",
+        message=(
+            f"Refund of ₹{booking.refund_amount or booking.total_amount} for booking #{booking.booking_reference} "
+            f"({booking.item.name}) has been processed."
+        ),
+        booking=booking,
+        item=booking.item,
+        event='admin_refund_processed',
     )
     try:
         from .push_service import send_web_push

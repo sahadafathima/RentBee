@@ -7,8 +7,8 @@ from rest_framework import status
 from rest_framework.test import APIClient
 
 from catalog.models import Category, Item, ItemImage
-from bookings.models import Booking, IssueReport
-from bookings.services import get_item_availability
+from bookings.models import Booking, IssueReport, InAppNotification
+from bookings.services import get_item_availability, notify_booking_event, notify_payment_verified
 
 User = get_user_model()
 
@@ -788,4 +788,249 @@ class AdminBookingAndInventoryTests(TestCase):
         self.assertIsNone(data_none.get("owner"))
         self.assertIsNone(data_none.get("owner_name"))
         self.assertIsNone(data_none.get("owner_email"))
+
+
+class AdminPaymentAndRefundTests(TestCase):
+    def setUp(self):
+        self.client = APIClient()
+        self.admin = User.objects.create_superuser(
+            email="admin_pay@rentbee.com",
+            password="AdminPassword123!",
+            full_name="Admin Payments",
+            phone_number="9990005550",
+        )
+        self.renter = User.objects.create_user(
+            email="renter_pay@rentbee.com",
+            password="CustomerPassword123!",
+            full_name="Renter One",
+            phone_number="9990005551",
+            is_active=True,
+            is_email_verified=True,
+        )
+        self.owner = User.objects.create_user(
+            email="owner_pay@rentbee.com",
+            password="OwnerPassword123!",
+            full_name="Owner One",
+            phone_number="9990005552",
+            is_active=True,
+            is_email_verified=True,
+        )
+        self.category = Category.objects.create(name="Cameras", icon="📷", is_active=True)
+        self.item = Item.objects.create(
+            name="Sony A7 IV Kit",
+            category=self.category,
+            owner=self.owner,
+            rental_price=Decimal("1000.00"),
+            deposit=Decimal("2000.00"),
+            stock=3,
+            is_published=True,
+        )
+
+        today = timezone.localdate()
+        # 1. Completed online payment
+        self.paid_booking = Booking.objects.create(
+            renter=self.renter,
+            item=self.item,
+            owner=self.owner,
+            start_date=today + timedelta(days=2),
+            end_date=today + timedelta(days=4),
+            duration_days=2,
+            daily_price=Decimal("1000.00"),
+            rental_amount=Decimal("2000.00"),
+            deposit_amount=Decimal("2000.00"),
+            total_amount=Decimal("4000.00"),
+            status="waiting_for_pickup",
+            payment_method="online",
+            payment_status="paid",
+            payment_verified_at=timezone.now(),
+            payment_transaction_id="pay_test_12345",
+            razorpay_order_id="order_test_12345",
+        )
+        # 2. Pending payment on cancelled booking (booking status != payment status)
+        self.pending_booking = Booking.objects.create(
+            renter=self.renter,
+            item=self.item,
+            owner=self.owner,
+            start_date=today + timedelta(days=5),
+            end_date=today + timedelta(days=6),
+            duration_days=1,
+            daily_price=Decimal("1000.00"),
+            rental_amount=Decimal("1000.00"),
+            deposit_amount=Decimal("2000.00"),
+            total_amount=Decimal("3000.00"),
+            status="cancelled",
+            payment_method="offline",
+            payment_status="pending",
+        )
+        # 3. Refund processing (paid online booking cancelled, refund pending)
+        self.refund_pending_booking = Booking.objects.create(
+            renter=self.renter,
+            item=self.item,
+            owner=self.owner,
+            start_date=today + timedelta(days=7),
+            end_date=today + timedelta(days=8),
+            duration_days=1,
+            daily_price=Decimal("1000.00"),
+            rental_amount=Decimal("1000.00"),
+            deposit_amount=Decimal("2000.00"),
+            total_amount=Decimal("3000.00"),
+            status="cancelled",
+            payment_method="online",
+            payment_status="paid",
+            payment_verified_at=timezone.now(),
+            payment_transaction_id="pay_test_pending_rf",
+            refund_amount=Decimal("3000.00"),
+            refund_status="pending",
+            refund_initiated_at=timezone.now(),
+        )
+        # 4. Refund completed
+        self.refund_processed_booking = Booking.objects.create(
+            renter=self.renter,
+            item=self.item,
+            owner=self.owner,
+            start_date=today + timedelta(days=10),
+            end_date=today + timedelta(days=12),
+            duration_days=2,
+            daily_price=Decimal("1000.00"),
+            rental_amount=Decimal("2000.00"),
+            deposit_amount=Decimal("2000.00"),
+            total_amount=Decimal("4000.00"),
+            status="cancelled",
+            payment_method="online",
+            payment_status="refunded",
+            payment_verified_at=timezone.now(),
+            payment_transaction_id="pay_test_done_rf",
+            refund_amount=Decimal("4000.00"),
+            refund_status="processed",
+            refund_transaction_id="rfnd_test_999",
+            refunded_at=timezone.now(),
+        )
+
+    def test_payment_endpoints_require_admin(self):
+        self.assertEqual(self.client.get("/api/admin/payments/").status_code, status.HTTP_401_UNAUTHORIZED)
+        self.assertEqual(self.client.get("/api/admin/payments/summary/").status_code, status.HTTP_401_UNAUTHORIZED)
+
+        self.client.force_authenticate(user=self.renter)
+        self.assertEqual(self.client.get("/api/admin/payments/").status_code, status.HTTP_403_FORBIDDEN)
+        self.assertEqual(self.client.get("/api/admin/payments/summary/").status_code, status.HTTP_403_FORBIDDEN)
+
+    def test_payment_summary_and_category_filtering(self):
+        self.client.force_authenticate(user=self.admin)
+
+        summary_res = self.client.get("/api/admin/payments/summary/")
+        self.assertEqual(summary_res.status_code, status.HTTP_200_OK)
+        self.assertEqual(summary_res.data["completed_count"], 3)
+        self.assertEqual(summary_res.data["paid_count"], 2)
+        self.assertEqual(summary_res.data["pending_count"], 1)
+        self.assertEqual(summary_res.data["refund_count"], 2)
+        self.assertEqual(summary_res.data["refund_processed_count"], 1)
+        self.assertEqual(summary_res.data["refund_pending_count"], 1)
+
+        completed_res = self.client.get("/api/admin/payments/?category=completed")
+        self.assertEqual(completed_res.status_code, status.HTTP_200_OK)
+        completed_refs = [r["booking_reference"] for r in completed_res.data["results"]]
+        self.assertIn(self.paid_booking.booking_reference, completed_refs)
+        self.assertNotIn(self.pending_booking.booking_reference, completed_refs)
+
+        pending_res = self.client.get("/api/admin/payments/?category=pending")
+        self.assertEqual(pending_res.status_code, status.HTTP_200_OK)
+        self.assertEqual(len(pending_res.data["results"]), 1)
+        pending_row = pending_res.data["results"][0]
+        self.assertEqual(pending_row["booking_reference"], self.pending_booking.booking_reference)
+        self.assertEqual(pending_row["payment_status"], "pending")
+        self.assertEqual(pending_row["booking_status"], "cancelled")
+
+        refund_res = self.client.get("/api/admin/payments/?category=refund")
+        self.assertEqual(refund_res.status_code, status.HTTP_200_OK)
+        self.assertEqual(len(refund_res.data["results"]), 2)
+        statuses = {r["booking_reference"]: r["refund_status"] for r in refund_res.data["results"]}
+        self.assertEqual(statuses[self.refund_pending_booking.booking_reference], "pending")
+        self.assertEqual(statuses[self.refund_processed_booking.booking_reference], "processed")
+
+    def test_payment_search_by_transaction_id_and_reference(self):
+        self.client.force_authenticate(user=self.admin)
+
+        res = self.client.get("/api/admin/payments/?category=completed&search=pay_test_12345")
+        self.assertEqual(res.status_code, status.HTTP_200_OK)
+        self.assertEqual(len(res.data["results"]), 1)
+        self.assertEqual(res.data["results"][0]["razorpay_transaction_id"], "pay_test_12345")
+
+        res_rf = self.client.get("/api/admin/payments/?category=refund&search=rfnd_test_999")
+        self.assertEqual(res_rf.status_code, status.HTTP_200_OK)
+        self.assertEqual(len(res_rf.data["results"]), 1)
+        self.assertEqual(res_rf.data["results"][0]["refund_reference_id"], "rfnd_test_999")
+
+
+class AdminProfileAndNotificationTests(TestCase):
+    def setUp(self):
+        self.client = APIClient()
+        self.admin = User.objects.create_superuser(
+            email="admin_notif@rentbee.com",
+            password="AdminPassword123!",
+            full_name="Admin Notif",
+            phone_number="9990006660",
+        )
+        self.renter = User.objects.create_user(
+            email="renter_notif@rentbee.com",
+            password="CustomerPassword123!",
+            full_name="Renter Notif",
+            phone_number="9990006661",
+            is_active=True,
+            is_email_verified=True,
+        )
+        self.owner = User.objects.create_user(
+            email="owner_notif@rentbee.com",
+            password="OwnerPassword123!",
+            full_name="Owner Notif",
+            phone_number="9990006662",
+            is_active=True,
+            is_email_verified=True,
+        )
+        self.category = Category.objects.create(name="Bikes", icon="🚲", is_active=True)
+        self.item = Item.objects.create(
+            name="Mountain Bike",
+            category=self.category,
+            owner=self.owner,
+            rental_price=Decimal("400.00"),
+            deposit=Decimal("1000.00"),
+            stock=1,
+            is_published=True,
+        )
+
+    def test_admin_profile_includes_account_metadata(self):
+        self.client.force_authenticate(user=self.admin)
+        res = self.client.get("/api/profile/")
+        self.assertEqual(res.status_code, status.HTTP_200_OK)
+        self.assertEqual(res.data["email"], "admin_notif@rentbee.com")
+        self.assertTrue(res.data["is_staff"])
+        self.assertTrue(res.data["is_superuser"])
+        self.assertEqual(res.data["user_id"], self.admin.id)
+
+    def test_admin_receives_real_booking_and_payment_notifications(self):
+        today = timezone.localdate()
+        booking = Booking.objects.create(
+            renter=self.renter,
+            item=self.item,
+            owner=self.owner,
+            start_date=today + timedelta(days=1),
+            end_date=today + timedelta(days=2),
+            duration_days=1,
+            daily_price=Decimal("400.00"),
+            rental_amount=Decimal("400.00"),
+            deposit_amount=Decimal("1000.00"),
+            total_amount=Decimal("1400.00"),
+            status="pending_approval",
+            payment_method="online",
+            payment_status="pending",
+        )
+        notify_booking_event(booking, "requested")
+        notify_payment_verified(booking)
+
+        self.client.force_authenticate(user=self.admin)
+        res = self.client.get("/api/bookings/notifications/")
+        self.assertEqual(res.status_code, status.HTTP_200_OK)
+        events = [n["event"] for n in res.data["results"]]
+        self.assertIn("admin_booking_requested", events)
+        self.assertIn("admin_payment_verified", events)
+        self.assertEqual(res.data["unread_count"], 2)
 

@@ -28,6 +28,12 @@ import AdminCategoryManagement from './Pages/AdminCategoryManagement'
 import AdminItemManagement from './Pages/AdminItemManagement'
 import AdminBookingManagement from './Pages/AdminBookingManagement'
 import AdminInventoryManagement from './Pages/AdminInventoryManagement'
+import AdminProfile from './Pages/AdminProfile'
+import AdminNotifications from './Pages/AdminNotifications'
+import AdminPaymentsOverview from './Pages/AdminPaymentsOverview'
+import AdminCompletedPayments from './Pages/AdminCompletedPayments'
+import AdminPendingPayments from './Pages/AdminPendingPayments'
+import AdminRefundManagement from './Pages/AdminRefundManagement'
 import Wishlist from './Pages/Wishlist'
 
 import ProtectedAdminRoute from './Components/ProtectedAdminRoute'
@@ -77,6 +83,12 @@ function App() {
             <Route path="/admin/items" element={<AdminItemManagement />} />
             <Route path="/admin/bookings" element={<AdminBookingManagement />} />
             <Route path="/admin/inventory" element={<AdminInventoryManagement />} />
+            <Route path="/admin/profile" element={<AdminProfile />} />
+            <Route path="/admin/notifications" element={<AdminNotifications />} />
+            <Route path="/admin/payments" element={<AdminPaymentsOverview />} />
+            <Route path="/admin/payments/completed" element={<AdminCompletedPayments />} />
+            <Route path="/admin/payments/pending" element={<AdminPendingPayments />} />
+            <Route path="/admin/payments/refund" element={<AdminRefundManagement />} />
           </Route>
 
           {/* Fallback */}

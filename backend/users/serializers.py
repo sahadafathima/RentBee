@@ -15,6 +15,7 @@ class LoginSerializer(serializers.Serializer):
 
 
 class ProfileSerializer(serializers.ModelSerializer):
+    user_id = serializers.IntegerField(source="user.id", read_only=True)
     full_name = serializers.CharField(source="user.full_name")
     email = serializers.EmailField(
         source="user.email",
@@ -23,16 +24,29 @@ class ProfileSerializer(serializers.ModelSerializer):
     phone_number = serializers.CharField(
         source="user.phone_number"
     )
+    is_staff = serializers.BooleanField(source="user.is_staff", read_only=True)
+    is_superuser = serializers.BooleanField(source="user.is_superuser", read_only=True)
+    is_active = serializers.BooleanField(source="user.is_active", read_only=True)
+    is_email_verified = serializers.BooleanField(source="user.is_email_verified", read_only=True)
+    is_phone_verified = serializers.BooleanField(source="user.is_phone_verified", read_only=True)
+    created_at = serializers.DateTimeField(source="user.created_at", read_only=True)
 
     class Meta:
         model = Profile
         fields = [
+            "user_id",
             "full_name",
             "email",
             "phone_number",
             "profile_image",
             "upi_id",
             "qr_code",
+            "is_staff",
+            "is_superuser",
+            "is_active",
+            "is_email_verified",
+            "is_phone_verified",
+            "created_at",
         ]
 
     def validate_phone_number(self, value):

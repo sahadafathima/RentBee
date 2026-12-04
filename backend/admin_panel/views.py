@@ -1,6 +1,8 @@
 
 from datetime import timedelta
-from django.db.models import Q, Count
+from decimal import Decimal
+from django.db.models import Q, Count, Sum
+from django.db.models.functions import Coalesce
 from django.utils import timezone
 from django.db import transaction
 from django.shortcuts import get_object_or_404
@@ -23,7 +25,11 @@ from bookings.services import (
 )
 
 from .permissions import IsAdminUser
-from .serializers import AdminUserSerializer, AdminInventoryItemSerializer
+from .serializers import (
+    AdminUserSerializer,
+    AdminInventoryItemSerializer,
+    AdminPaymentTransactionSerializer,
+)
 
 # Search, Filter and Pagination
 
@@ -731,4 +737,146 @@ class AdminStockUpdateView(APIView):
                 'message': f'Stock updated successfully to {new_stock} units.',
                 'item': serializer.data
             }, status=status.HTTP_200_OK)
+
+
+# ==============================================================================
+# Admin Payment & Refund Management Views
+# ==============================================================================
+
+def _refund_queryset_filter():
+    return (
+        Q(refund_status__in=['pending', 'processed', 'failed']) |
+        Q(payment_status='refunded') |
+        Q(cash_returned_at__isnull=False) |
+        Q(refund_transaction_id__gt='')
+    )
+
+
+class AdminPaymentSummaryView(APIView):
+    """
+    Returns accurate aggregate counts and amounts for Completed, Pending, and Refund
+    transactions across all historical booking records.
+    """
+    permission_classes = [IsAuthenticated, IsAdminUser]
+
+    def get(self, request):
+        completed_qs = Booking.objects.filter(payment_status__in=['paid', 'refunded'])
+        paid_qs = Booking.objects.filter(payment_status='paid')
+        pending_qs = Booking.objects.filter(payment_status='pending')
+        failed_qs = Booking.objects.filter(payment_status='failed')
+        refund_qs = Booking.objects.filter(_refund_queryset_filter())
+
+        refund_processed_qs = refund_qs.filter(
+            Q(refund_status='processed') | Q(payment_status='refunded') | Q(cash_returned_at__isnull=False)
+        )
+        refund_pending_qs = refund_qs.filter(refund_status='pending')
+        refund_failed_qs = refund_qs.filter(refund_status='failed')
+
+        completed_total = completed_qs.aggregate(total=Coalesce(Sum('total_amount'), Decimal('0.00')))['total']
+        pending_total = pending_qs.aggregate(total=Coalesce(Sum('total_amount'), Decimal('0.00')))['total']
+        refund_total = refund_processed_qs.aggregate(
+            total=Coalesce(Sum(Coalesce('refund_amount', 'total_amount')), Decimal('0.00'))
+        )['total']
+
+        return Response({
+            'completed_count': completed_qs.count(),
+            'paid_count': paid_qs.count(),
+            'completed_amount': str(completed_total),
+            'pending_count': pending_qs.count(),
+            'pending_amount': str(pending_total),
+            'failed_count': failed_qs.count(),
+            'refund_count': refund_qs.count(),
+            'refund_processed_count': refund_processed_qs.count(),
+            'refund_pending_count': refund_pending_qs.count(),
+            'refund_failed_count': refund_failed_qs.count(),
+            'refunded_amount': str(refund_total),
+        }, status=status.HTTP_200_OK)
+
+
+class AdminPaymentListView(APIView):
+    """
+    Lists all historical payment and refund records for administrators.
+    Supports category ('completed', 'pending', 'refund'), search, payment_method,
+    status sub-filter, and pagination.
+    """
+    permission_classes = [IsAuthenticated, IsAdminUser]
+
+    def get(self, request):
+        qs = Booking.objects.select_related(
+            'renter', 'owner', 'item', 'item__category',
+            'payment_verified_by', 'cash_returned_by'
+        )
+
+        category = request.query_params.get('category', '').strip().lower()
+        if category == 'completed':
+            qs = qs.filter(payment_status__in=['paid', 'refunded'])
+        elif category == 'pending':
+            qs = qs.filter(payment_status='pending')
+        elif category == 'refund':
+            qs = qs.filter(_refund_queryset_filter())
+        elif category:
+            return Response(
+                {'error': 'Invalid category. Use completed, pending, or refund.'},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+
+        payment_method = request.query_params.get('payment_method', '').strip().lower()
+        if payment_method in ('online', 'offline'):
+            qs = qs.filter(payment_method=payment_method)
+        elif payment_method:
+            return Response(
+                {'error': 'Invalid payment_method. Use online or offline.'},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+
+        sub_status = request.query_params.get('status', '').strip().lower()
+        if sub_status:
+            if category == 'completed' and sub_status in ('paid', 'refunded'):
+                qs = qs.filter(payment_status=sub_status)
+            elif category == 'refund':
+                if sub_status == 'processed':
+                    qs = qs.filter(
+                        Q(refund_status='processed') | Q(payment_status='refunded') | Q(cash_returned_at__isnull=False)
+                    )
+                elif sub_status in ('pending', 'failed'):
+                    qs = qs.filter(refund_status=sub_status)
+                else:
+                    return Response(
+                        {'error': 'Invalid refund status filter.'},
+                        status=status.HTTP_400_BAD_REQUEST
+                    )
+            elif sub_status in ('pending', 'paid', 'failed', 'refunded'):
+                qs = qs.filter(payment_status=sub_status)
+
+        search = request.query_params.get('search', '').strip()
+        if search:
+            search_q = (
+                Q(booking_reference__icontains=search) |
+                Q(payment_transaction_id__icontains=search) |
+                Q(razorpay_order_id__icontains=search) |
+                Q(refund_transaction_id__icontains=search) |
+                Q(renter__full_name__icontains=search) |
+                Q(renter__email__icontains=search) |
+                Q(item__name__icontains=search)
+            )
+            cleaned_id = search.upper().removeprefix('PAY-').removeprefix('RF-').lstrip('#')
+            if cleaned_id.isdigit():
+                search_q |= Q(id=int(cleaned_id))
+            qs = qs.filter(search_q)
+
+        qs = qs.order_by('-created_at', '-id')
+
+        paginator = PageNumberPagination()
+        try:
+            page_size = int(request.query_params.get('page_size', 10))
+            paginator.page_size = min(max(page_size, 1), 100)
+        except (ValueError, TypeError):
+            paginator.page_size = 10
+
+        page = paginator.paginate_queryset(qs, request, view=self)
+        serializer = AdminPaymentTransactionSerializer(page, many=True, context={'request': request})
+
+        response = paginator.get_paginated_response(serializer.data)
+        response.data['total_pages'] = paginator.page.paginator.num_pages
+        return response
 
